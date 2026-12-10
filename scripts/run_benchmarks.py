@@ -1126,7 +1126,7 @@ def main():
                 it = iter(mlip_res.processed_structures)
                 for local_i in range(len(my_structures)):
                     aligned.append(None if local_i in failed_set else next(it))
-                tmp_out = shard_out.with_suffix(".pkl.tmp")
+                tmp_out = shard_out.with_suffix(f".{os.getpid()}.pkl.tmp")
                 with open(tmp_out, "wb") as _f:
                     _pickle.dump({"indices": my_indices, "structures": aligned}, _f, protocol=_pickle.HIGHEST_PROTOCOL)
                 tmp_out.replace(shard_out)
