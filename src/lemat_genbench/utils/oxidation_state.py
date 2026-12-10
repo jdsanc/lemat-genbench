@@ -11,6 +11,73 @@ from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
 from lemat_genbench.utils.logging import logger
 
 
+
+_CACHED_OXI_PROBS = None
+
+
+def _get_cached_oxi_probs(here: Path) -> dict:
+    global _CACHED_OXI_PROBS
+    if _CACHED_OXI_PROBS is None:
+        three_up = here.parents[2]
+        oxi_probs_path = three_up / "data" / "lemat_icsd_oxi_dict_probs.json"
+        if not oxi_probs_path.exists():
+            oxi_probs_path = here.parent / "data" / "lemat_icsd_oxi_dict_probs.json"
+        with open(oxi_probs_path, "r") as f:
+            _CACHED_OXI_PROBS = json.load(f)
+    return _CACHED_OXI_PROBS
+
+
+def _iter_bounded_oxi_combos(oxids, m: int):
+    if m == 0:
+        yield ()
+        return
+    k_len = len(oxids)
+    for a in range(k_len):
+        oa = oxids[a]
+        yield (oa,) * m
+        if m >= 2:
+            neighbors = [oxids[b] for b in range(a + 1, k_len) if abs(oa - oxids[b]) <= 1]
+            if neighbors:
+                for cnt_a in range(m - 1, 0, -1):
+                    prefix = (oa,) * cnt_a
+                    cnt_b = m - cnt_a
+                    for ob in neighbors:
+                        yield prefix + (ob,) * cnt_b
+
+
+def _iter_target_sums(el_sums, target_charge):
+    n = len(el_sums)
+    if n == 0:
+        if target_charge == 0:
+            yield ()
+        return
+    if any(len(s) == 0 for s in el_sums):
+        return
+    suf_min = [0] * (n + 1)
+    suf_max = [0] * (n + 1)
+    for i in range(n - 1, -1, -1):
+        suf_min[i] = suf_min[i + 1] + min(el_sums[i])
+        suf_max[i] = suf_max[i + 1] + max(el_sums[i])
+    cur = [None] * n
+
+    def dfs(i, rem):
+        if i == n - 1:
+            for v in el_sums[i]:
+                if v == rem:
+                    cur[i] = v
+                    yield tuple(cur)
+            return
+        lo = suf_min[i + 1]
+        hi = suf_max[i + 1]
+        for v in el_sums[i]:
+            nxt = rem - v
+            if lo <= nxt <= hi:
+                cur[i] = v
+                yield from dfs(i + 1, nxt)
+
+    yield from dfs(0, target_charge)
+
+
 def electronegativity_correlation(
         elements: list[str],
         oxidation_states: list[int | float]
@@ -112,18 +179,7 @@ def compositional_oxi_state_guesses(
             )
 
     # Load prior probabilities of oxidation states, used to rank solutions
-    here = Path(__file__).resolve().parent
-    three_up = here.parents[2]
-
-    # Try loading from repo root first, fallback to package data directory
-    oxi_probs_path = three_up / "data" / "lemat_icsd_oxi_dict_probs.json"
-    if not oxi_probs_path.exists():
-        # Fallback: load from package data directory (works when installed as package)
-        package_data_dir = here.parent / "data"
-        oxi_probs_path = package_data_dir / "lemat_icsd_oxi_dict_probs.json"
-
-    with open(oxi_probs_path, "r") as f:
-        loaded_dict = json.load(f)
+    loaded_dict = _get_cached_oxi_probs(Path(__file__).resolve().parent)
     type(comp).oxi_prob = loaded_dict
     oxi_states_override = oxi_states_override or {}
     # Assert Composition only has integer amounts
@@ -156,7 +212,7 @@ def compositional_oxi_state_guesses(
 
         # Get all possible combinations of oxidation states
         # and sum each combination
-        for oxid_combo in combinations_with_replacement(oxids, int(el_amt[el])):
+        for oxid_combo in _iter_bounded_oxi_combos(oxids, int(el_amt[el])):
             # check to make sure none of the oxidation states deviate by more than 1 
             if max(oxid_combo) - min(oxid_combo) <= 1: 
                 # List this sum as a possible option
@@ -191,9 +247,8 @@ def compositional_oxi_state_guesses(
     all_oxid_combo = []  # will contain the best combination of oxidation states for each site
     all_scores = []  # will contain a score for each solution
     scores = []
-    for x in product(*el_sums):
-        # Each x is a trial of one possible oxidation sum for each element
-        if sum(x) == target_charge:  # charge balance condition
+    for x in _iter_target_sums(el_sums, target_charge):
+        if True:  # charge balance condition already satisfied
             el_sum_sol = dict(zip(elements, x, strict=True))  # element->oxid_sum
             # Normalize oxid_sum by amount to get avg oxid state
             sol = {el: v / el_amt[el] for el, v in el_sum_sol.items()}

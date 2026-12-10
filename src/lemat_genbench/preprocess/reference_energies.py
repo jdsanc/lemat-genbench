@@ -14,6 +14,111 @@ from tqdm import tqdm
 
 CURRENT_FOLDER = os.path.dirname(Path(__file__).resolve())
 
+@lru_cache(maxsize=4)
+def _load_element_chem_pot(element_chem_pot_file: str):
+    if not os.path.exists(element_chem_pot_file):
+        raise FileNotFoundError(
+            f"Reference energy file not found: {element_chem_pot_file}. "
+            "Run build_formation_energy_reference_file() first."
+        )
+    with open(element_chem_pot_file) as f:
+        return json.load(f)
+
+
+@lru_cache(maxsize=None)
+def _load_fast_hull_index(hull_type: str, threshold: float = 0.001):
+    import pickle
+    threshold_tag = f"{threshold:.3f}".replace(".", "_")
+    hull_dir = os.path.join(CURRENT_FOLDER, "..", "..", "..", "data", "convex_hulls")
+    fast_name = (
+        f"{hull_type}_fast_hull.pkl"
+        if abs(float(threshold) - 0.001) <= 1e-9
+        else f"{hull_type}_{threshold_tag}_fast_hull.pkl"
+    )
+    fast_path = os.path.join(hull_dir, fast_name)
+    if os.path.exists(fast_path):
+        with open(fast_path, "rb") as f:
+            data = pickle.load(f)
+        data["pd_entries"] = [None] * len(data["energies"])
+        return data
+
+    df = _retrieve_df(hull_type, threshold)
+    mat = sparse.csr_matrix(_retrieve_matrix(hull_type, threshold))
+    coo = mat.tocoo()
+    n_rows = mat.shape[0]
+    mask_lo = np.zeros(n_rows, dtype=np.uint64)
+    mask_hi = np.zeros(n_rows, dtype=np.uint64)
+    lo_sel = coo.col < 64
+    if np.any(lo_sel):
+        np.bitwise_or.at(mask_lo, coo.row[lo_sel], np.left_shift(np.uint64(1), coo.col[lo_sel].astype(np.uint64)))
+    hi_sel = ~lo_sel
+    if np.any(hi_sel):
+        np.bitwise_or.at(mask_hi, coo.row[hi_sel], np.left_shift(np.uint64(1), (coo.col[hi_sel] - 64).astype(np.uint64)))
+    energies = df["energy"].to_numpy(dtype=np.float64, copy=True)
+    species_counts = [dict(Counter(s)) for s in df["species_at_sites"]]
+    data = {
+        "mask_lo": mask_lo,
+        "mask_hi": mask_hi,
+        "energies": energies,
+        "species_counts": species_counts,
+    }
+    try:
+        os.makedirs(hull_dir, exist_ok=True)
+        tmp_path = f"{fast_path}.{os.getpid()}.tmp"
+        with open(tmp_path, "wb") as f:
+            pickle.dump(data, f, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(tmp_path, fast_path)
+    except OSError:
+        pass
+    data["pd_entries"] = [None] * len(energies)
+    return data
+
+
+def _composition_bitmask(elements) -> tuple[int, int]:
+    lo = np.uint64(0)
+    hi = np.uint64(0)
+    for element in elements:
+        try:
+            if isinstance(element, str):
+                base_element = element.rstrip("+-0123456789") if ("+" in element or "-" in element) else element
+            elif hasattr(element, "element"):
+                base_element = element.element
+            else:
+                base_element = element
+            z = int(Element(base_element).number)
+            if z < 64:
+                lo |= np.uint64(1) << np.uint64(z)
+            else:
+                hi |= np.uint64(1) << np.uint64(z - 64)
+        except ValueError:
+            continue
+    return int(lo), int(hi)
+
+
+@lru_cache(maxsize=8192)
+def _get_cached_phase_diagram(hull_type: str, threshold: float, lo_int: int, hi_int: int):
+    fast = _load_fast_hull_index(hull_type, threshold)
+    if fast is None:
+        return None
+    nlo = ~np.uint64(lo_int)
+    nhi = ~np.uint64(hi_int)
+    idx = np.flatnonzero(((fast["mask_lo"] & nlo) | (fast["mask_hi"] & nhi)) == 0)
+    if len(idx) == 0:
+        return ()
+    entries_cache = fast["pd_entries"]
+    sc = fast["species_counts"]
+    en = fast["energies"]
+    pd_entries = []
+    for i in idx:
+        i_py = int(i)
+        ent = entries_cache[i_py]
+        if ent is None:
+            ent = PDEntry(Composition(sc[i_py]), float(en[i_py]))
+            entries_cache[i_py] = ent
+        pd_entries.append(ent)
+    return PhaseDiagram(pd_entries)
+
+
 
 def build_formation_energy_reference_file():
     ds_pbe = load_dataset("LeMaterial/LeMat-Bulk", "compatible_pbe")
@@ -62,14 +167,7 @@ def get_formation_energy_from_composition_energy(
 ):
     element_chem_pot_file = os.path.join(CURRENT_FOLDER, "element_chem_pot.json")
 
-    if not os.path.exists(element_chem_pot_file):
-        raise FileNotFoundError(
-            f"Reference energy file not found: {element_chem_pot_file}. "
-            "Run build_formation_energy_reference_file() first."
-        )
-
-    with open(element_chem_pot_file) as f:
-        element_chem_pot = json.load(f)
+    element_chem_pot = _load_element_chem_pot(element_chem_pot_file)
 
     try:
         res = 0
@@ -395,26 +493,27 @@ def get_energy_above_hull(total_energy, composition, hull_type="dft", threshold=
     """
 
     try:
-        intersection_elements = filter_df(
-            _retrieve_df(hull_type, threshold),
-            _retrieve_matrix(hull_type, threshold),
-            composition,
-        )
-
-        # Create PDEntries from the filtered DataFrame
-        # using species_at_sites for composition because no ambiguity there
-        pd_entries = [
-            PDEntry(Composition(Counter(row["species_at_sites"])), row["energy"])
-            for _, row in intersection_elements.iterrows()
-        ]
-
-        if not pd_entries:
+        lo_int, hi_int = _composition_bitmask(composition.elements)
+        pd = _get_cached_phase_diagram(hull_type, threshold, lo_int, hi_int)
+        if pd == ():
             raise ValueError(
                 f"No entries found in dataset containing any of the elements in: {composition.elements}"
             )
-
-        # Construct phase diagram
-        pd = PhaseDiagram(pd_entries)
+        if pd is None:
+            intersection_elements = filter_df(
+                _retrieve_df(hull_type, threshold),
+                _retrieve_matrix(hull_type, threshold),
+                composition,
+            )
+            pd_entries = [
+                PDEntry(Composition(Counter(row["species_at_sites"])), row["energy"])
+                for _, row in intersection_elements.iterrows()
+            ]
+            if not pd_entries:
+                raise ValueError(
+                    f"No entries found in dataset containing any of the elements in: {composition.elements}"
+                )
+            pd = PhaseDiagram(pd_entries)
 
         # Convert charged species to neutral composition for PDEntry creation
         # This follows the same logic as get_formation_energy_from_composition_energy

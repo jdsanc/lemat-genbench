@@ -1,6 +1,16 @@
 import time
 from abc import ABC, abstractmethod
-from concurrent.futures import ProcessPoolExecutor
+import multiprocessing
+from concurrent.futures import ProcessPoolExecutor, as_completed
+
+_WORKER_GPU_ID = None
+
+
+def _init_mlip_worker(gpu_queue):
+    global _WORKER_GPU_ID
+    _WORKER_GPU_ID = gpu_queue.get()
+    import torch
+    torch.cuda.set_device(_WORKER_GPU_ID)
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, List, Optional, TypeVar
@@ -193,6 +203,16 @@ class BasePreprocessor(ABC):
             - List of indices (local to batch) of structures that failed.
             - List of warning messages for failures.
         """
+        if _WORKER_GPU_ID is not None and "mlip_configs" in process_args:
+            import torch
+            torch.cuda.set_device(_WORKER_GPU_ID)
+            dev = torch.device(f"cuda:{_WORKER_GPU_ID}")
+            process_args = {
+                **process_args,
+                "mlip_configs": {
+                    k: {**v, "device": dev} for k, v in process_args["mlip_configs"].items()
+                },
+            }
         batch_results: List[Optional[Structure]] = []
         failed_indices_in_batch: List[int] = []
         warnings_for_batch: List[str] = []
@@ -298,24 +318,35 @@ class BasePreprocessor(ABC):
                 # Parallel computation
                 # Ensure batch_size is at least 1, and doesn't create more batches than structures or jobs
                 num_workers = min(self.config.n_jobs, n_input)
-                batch_size = max(
-                    1, (n_input + num_workers - 1) // num_workers
-                )  # Distribute as evenly as possible
-
+                num_chunks = min(n_input, num_workers * 24)
+                batch_size = max(1, (n_input + num_chunks - 1) // num_chunks)
                 batches = self._split_into_batches(structures, batch_size)
+                exec_kw = {"max_workers": num_workers}
+                if "mlip_configs" in process_args:
+                    import torch
+                    mp_ctx = multiprocessing.get_context("spawn")
+                    exec_kw["mp_context"] = mp_ctx
+                    ngpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
+                    if ngpus > 0:
+                        gpu_q = mp_ctx.Queue()
+                        for w_idx in range(num_workers):
+                            gpu_q.put(w_idx % ngpus)
+                        exec_kw["initializer"] = _init_mlip_worker
+                        exec_kw["initargs"] = (gpu_q,)
 
-                with ProcessPoolExecutor(max_workers=num_workers) as executor:
-                    futures = [
-                        executor.submit(
+                with ProcessPoolExecutor(**exec_kw) as executor:
+                    future_to_offset = {}
+                    offset = 0
+                    for batch in batches:
+                        fut = executor.submit(
                             self._process_batch, batch, process_args, self.__class__
                         )
-                        for batch in batches
-                    ]
+                        future_to_offset[fut] = offset
+                        offset += len(batch)
 
-                    current_original_idx_offset = 0
-                    # Add progress bar for parallel processing
                     with tqdm(total=len(batches), desc=f"Processing batches ({num_workers} workers)", unit="batch") as pbar:
-                        for future in futures:
+                        for future in as_completed(future_to_offset):
+                            batch_offset = future_to_offset[future]
                             (
                                 batch_processed_structures_or_nones,
                                 failed_indices_in_batch,
@@ -325,20 +356,14 @@ class BasePreprocessor(ABC):
                             for i, struct_or_none in enumerate(
                                 batch_processed_structures_or_nones
                             ):
-                                original_idx = current_original_idx_offset + i
-                                if original_idx < n_input:  # Boundary check
+                                original_idx = batch_offset + i
+                                if original_idx < n_input:
                                     all_results_with_nones[original_idx] = struct_or_none
 
                             global_failed_indices.extend(
-                                [
-                                    current_original_idx_offset + i
-                                    for i in failed_indices_in_batch
-                                ]
+                                [batch_offset + i for i in failed_indices_in_batch]
                             )
                             global_warnings.extend(warnings_for_batch)
-                            current_original_idx_offset += len(
-                                batch_processed_structures_or_nones
-                            )
                             pbar.update(1)
 
             # Filter out Nones to get successfully processed structures

@@ -57,6 +57,37 @@ from lemat_genbench.preprocess.validity_preprocess import ValidityPreprocessor
 from lemat_genbench.utils.logging import logger
 
 
+def _resolve_cpu_n_jobs() -> int:
+    return max(
+        1,
+        int(
+            os.environ.get(
+                "LEMAT_CPU_N_JOBS",
+                os.environ.get("SLURM_CPUS_PER_TASK", os.cpu_count() or 1),
+            )
+        ),
+    )
+
+
+def _resolve_mlip_n_jobs() -> int:
+    raw = os.environ.get("MLIP_PREPROCESSOR_N_JOBS", "").strip()
+    cpu_cap = _resolve_cpu_n_jobs()
+    if raw and raw.lower() != "auto":
+        return max(1, min(int(raw), cpu_cap))
+    if not torch.cuda.is_available():
+        return cpu_cap
+    # Measured per-worker footprint (ORB + MACE + UMA): ~1.4 GiB VRAM, ~3.7 GiB RSS, 1 CPU core.
+    slurm_mem_mb = int(os.environ.get("SLURM_MEM_PER_NODE", "0") or "0")
+    ram_gib = (slurm_mem_mb / 1024.0) if slurm_mem_mb > 0 else (psutil.virtual_memory().total / (1024 ** 3))
+    ram_cap = max(1, int((ram_gib - 12.0) // 4.5))
+    vram_cap = 0
+    for g in range(torch.cuda.device_count()):
+        gib = torch.cuda.get_device_properties(g).total_memory / (1024 ** 3)
+        vram_cap += max(1, int((gib - 6.0) // 2.3))
+    worker_cpu_cap = max(1, cpu_cap - 2) if cpu_cap >= 6 else cpu_cap
+    return max(1, min(vram_cap, ram_cap, worker_cpu_cap))
+
+
 def get_memory_usage():
     """Get current memory usage in MB."""
     process = psutil.Process()
@@ -164,7 +195,7 @@ def load_cif_files(input_path: str) -> List[str]:
         cif_paths = []
 
         # Find all .cif files in the directory (recursive)
-        for cif_file in input_path_obj.rglob("*.cif"):
+        for cif_file in sorted(input_path_obj.rglob("*.cif")):
             cif_paths.append(str(cif_file))
 
         if not cif_paths:
@@ -404,7 +435,7 @@ def create_preprocessor_config(
 
 
 def run_validity_preprocessing_and_filtering(
-    structures, config: Dict[str, Any], monitor_memory: bool = False
+    structures, config: Dict[str, Any], monitor_memory: bool = False, run_name: str = ""
 ):
     """Run validity preprocessing and generate benchmark result, then filter to valid structures only.
 
@@ -444,14 +475,20 @@ def run_validity_preprocessing_and_filtering(
         plausibility_max_mass_density=max_mass_density,
         plausibility_check_format=check_format,
         plausibility_check_symmetry=check_symmetry,
+        n_jobs=_resolve_cpu_n_jobs(),
     )
 
     # Create source IDs for tracking
-    structure_sources = [f"structure_{i}" for i in range(len(structures))]
+    structure_sources = [
+        s.properties.get("cif_file", f"structure_{i}")
+        for i, s in enumerate(structures)
+    ]
     validity_preprocessor_result = validity_preprocessor.run(
         structures, structure_sources=structure_sources
     )
     processed_structures = validity_preprocessor_result.processed_structures
+    if run_name:
+        save_per_crystal_validity_raw(processed_structures, run_name)
 
     # Generate benchmark result from preprocessor data
     validity_benchmark_result = validity_preprocessor.generate_benchmark_result(
@@ -568,7 +605,7 @@ def run_remaining_preprocessors(
             f"Running distribution preprocessor on {len(processed_structures)} valid structures..."
         )
         start_time = time.time()
-        dist_preprocessor = DistributionPreprocessor()
+        dist_preprocessor = DistributionPreprocessor(n_jobs=_resolve_cpu_n_jobs())
         dist_result = dist_preprocessor(processed_structures)
         processed_structures = dist_result.processed_structures
         preprocessor_results["distribution"] = dist_result
@@ -627,7 +664,8 @@ def run_remaining_preprocessors(
         # 4 concurrent copies of orb+mace+uma onto the GPU -- reliably OOMs on an
         # 8GB card. Override via MLIP_PREPROCESSOR_N_JOBS for the GPU at hand
         # (e.g. 1 on a consumer GPU, higher on an A100/H100 with more VRAM).
-        mlip_n_jobs = int(os.environ.get("MLIP_PREPROCESSOR_N_JOBS", "4"))
+        mlip_n_jobs = _resolve_mlip_n_jobs()
+        logger.info(f"Using {mlip_n_jobs} MLIP worker processes across {torch.cuda.device_count() if torch.cuda.is_available() else 0} GPUs (cpu_n_jobs={_resolve_cpu_n_jobs()})")
 
         mlip_preprocessor = MultiMLIPStabilityPreprocessor(
             mlip_names=["orb", "mace", "uma"],
@@ -653,8 +691,8 @@ def run_remaining_preprocessors(
             f"✅ Multi-MLIP preprocessing complete for {len(processed_structures)} valid structures in {elapsed_time:.1f}s"
         )
 
-        # Save embeddings if they were extracted
-        if extract_embeddings and processed_structures:
+        # Keep embeddings in RAM for DistributionBenchmark (FrechetDistance), skip bulky disk pickle dump
+        if False and extract_embeddings and processed_structures:
             save_embeddings_from_structures(
                 processed_structures,
                 config,
@@ -736,7 +774,7 @@ def run_remaining_benchmarks(
                         fingerprint_method=config.get(
                             "fingerprint_method", "short-bawl"
                         ),
-                        n_jobs=novelty_settings.get("n_jobs", 1),
+                        n_jobs=_resolve_cpu_n_jobs(),
                     )
 
                 elif family == "uniqueness":
@@ -746,7 +784,7 @@ def run_remaining_benchmarks(
                         fingerprint_method=config.get(
                             "fingerprint_method", "short-bawl"
                         ),
-                        n_jobs=1,
+                        n_jobs=_resolve_cpu_n_jobs(),
                     )
 
                 elif family == "hhi":
@@ -771,6 +809,7 @@ def run_remaining_benchmarks(
                             "fingerprint_method", "short-bawl"
                         ),
                         include_metasun=sun_settings.get("include_metasun", True),
+                        n_jobs=_resolve_cpu_n_jobs(),
                     )
 
                 elif family == "stability":
@@ -807,6 +846,105 @@ def run_remaining_benchmarks(
     log_memory_usage("after remaining benchmarks")
 
     return results
+
+
+
+def save_per_crystal_validity_raw(processed_structures, run_name: str) -> Path:
+    import csv as _csv
+    results_dir = Path(__file__).parent.parent / "results_final"
+    results_dir.mkdir(exist_ok=True)
+    out_csv = results_dir / f"{run_name}_per_crystal_validity.csv"
+    fields = [
+        "structure_id",
+        "cif_file",
+        "formula",
+        "reduced_formula",
+        "n_sites",
+        "volume",
+        "mass_density",
+        "atomic_density",
+        "overall_valid",
+        "charge_valid",
+        "charge_deviation",
+        "distance_valid",
+        "distance_score",
+        "plausibility_valid",
+        "plausibility_score",
+    ]
+    with open(out_csv, "w", newline="") as f:
+        w = _csv.DictWriter(f, fieldnames=fields)
+        w.writeheader()
+        for idx, st in enumerate(processed_structures):
+            props = st.properties
+            vol = float(st.volume)
+            w.writerow({
+                "structure_id": props.get("structure_id", idx),
+                "cif_file": props.get("cif_file", props.get("original_source", f"structure_{idx}")),
+                "formula": st.composition.formula,
+                "reduced_formula": st.composition.reduced_formula,
+                "n_sites": len(st),
+                "volume": vol,
+                "mass_density": float(st.density),
+                "atomic_density": len(st) / vol if vol > 0 else 0.0,
+                "overall_valid": props.get("overall_valid", False),
+                "charge_valid": props.get("charge_valid", False),
+                "charge_deviation": props.get("charge_deviation", ""),
+                "distance_valid": props.get("distance_valid", False),
+                "distance_score": props.get("distance_score", ""),
+                "plausibility_valid": props.get("plausibility_valid", False),
+                "plausibility_score": props.get("plausibility_score", ""),
+            })
+    logger.info(f"💾 Saved per-crystal validity CSV: {out_csv}")
+    return out_csv
+
+
+def save_per_crystal_mlip_raw(processed_valid_structures, run_name: str) -> None:
+    import csv as _csv
+    import pickle as _pickle
+    results_dir = Path(__file__).parent.parent / "results_final"
+    results_dir.mkdir(exist_ok=True)
+    out_csv = results_dir / f"{run_name}_per_crystal_mlip.csv"
+    out_pkl = results_dir / f"{run_name}_relaxed_structures.pkl"
+    skip_prefixes = ("node_embeddings_", "graph_embedding_", "forces_", "relaxed_structure_", "validity_details")
+    scalar_keys = []
+    seen = set()
+    relaxed_payload = {}
+    rows = []
+    for idx, st in enumerate(processed_valid_structures):
+        props = st.properties
+        cif_name = props.get("cif_file", props.get("original_source", f"valid_{idx}"))
+        row = {
+            "structure_id": props.get("structure_id", idx),
+            "cif_file": cif_name,
+            "formula": st.composition.formula,
+            "reduced_formula": st.composition.reduced_formula,
+            "n_sites": len(st),
+        }
+        rel_entry = {}
+        for k, v in props.items():
+            if k.startswith("relaxed_structure_") and v is not None:
+                rel_entry[k.replace("relaxed_structure_", "")] = v
+                continue
+            if k.startswith(skip_prefixes) or k in row:
+                continue
+            if isinstance(v, (int, float, bool, str)) or hasattr(v, "item"):
+                val = v.item() if hasattr(v, "item") else v
+                row[k] = val
+                if k not in seen:
+                    seen.add(k)
+                    scalar_keys.append(k)
+        if rel_entry:
+            relaxed_payload[cif_name] = rel_entry
+        rows.append(row)
+    fields = ["structure_id", "cif_file", "formula", "reduced_formula", "n_sites"] + sorted(scalar_keys)
+    with open(out_csv, "w", newline="") as f:
+        w = _csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
+        w.writeheader()
+        w.writerows(rows)
+    if relaxed_payload:
+        with open(out_pkl, "wb") as f:
+            _pickle.dump(relaxed_payload, f)
+    logger.info(f"💾 Saved per-crystal MLIP CSV ({len(rows)} structures) to {out_csv} and relaxed structures ({len(relaxed_payload)}) to {out_pkl}")
 
 
 def save_results(
@@ -900,6 +1038,10 @@ def main():
         action="store_true",
         help="Automatically generate embedding analysis plots after Multi-MLIP preprocessing",
     )
+    parser.add_argument("--prep-shards", action="store_true", help="Run CIF loading + Validity + Distribution preprocessors once and save .shards/<name>_prep.pkl")
+    parser.add_argument("--num-shards", type=int, default=0, help="Total number of Multi-MLIP GPU shards")
+    parser.add_argument("--shard-id", type=int, default=-1, help="0-indexed Multi-MLIP GPU shard ID")
+    parser.add_argument("--merge-shards", type=int, default=0, help="Merge N completed Multi-MLIP shards and run final benchmarks")
 
     args = parser.parse_args()
 
@@ -912,6 +1054,151 @@ def main():
     try:
         # Log initial memory usage
         log_memory_usage("start of benchmark run", force_log=args.monitor_memory)
+
+        import pickle as _pickle
+        shards_dir = Path(__file__).parent.parent / "results_final" / ".shards"
+        shards_dir.mkdir(parents=True, exist_ok=True)
+        prep_pkl = shards_dir / f"{args.name}_prep.pkl"
+
+        if args.num_shards > 0 and args.shard_id >= 0:
+            if not prep_pkl.is_file():
+                raise FileNotFoundError(f"Missing prep file: {prep_pkl}")
+            with open(prep_pkl, "rb") as _f:
+                prep_data = _pickle.load(_f)
+            config = load_benchmark_config(args.config)
+            if args.fingerprint_method != "short-bawl":
+                config["fingerprint_method"] = args.fingerprint_method
+            benchmark_families = args.families or ["distribution", "diversity", "novelty", "uniqueness", "hhi", "sun", "stability"]
+            preprocessor_config = create_preprocessor_config(benchmark_families, args.fingerprint_method, args.generate_embedding_plots)
+            valid_structures = prep_data["pre_mlip_structures"]
+
+            device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+            mlip_configs_from_file = config.get("preprocessor_config", {}).get("mlip_configs", {})
+            default_mlip_configs = {
+                "orb": {"model_type": "orb_v3_conservative_inf_omat", "device": device, "hull_type": "orb_conserv_inf"},
+                "mace": {"model_type": "mp", "device": device, "hull_type": "mace_mp"},
+                "uma": {"task": "omat", "device": device, "hull_type": "uma"},
+            }
+            mlip_configs = {}
+            for m_name in ["orb", "mace", "uma"]:
+                mlip_configs[m_name] = default_mlip_configs[m_name].copy()
+                if m_name in mlip_configs_from_file:
+                    mlip_configs[m_name].update(mlip_configs_from_file[m_name])
+                    mlip_configs[m_name]["device"] = device
+
+            mlip_preprocessor = None
+            job_t0 = time.time()
+            shards_completed_here = 0
+            order = [(args.shard_id + k) % args.num_shards for k in range(args.num_shards)]
+            for sid in order:
+                if shards_completed_here > 0 and (time.time() - job_t0) > 360.0:
+                    break
+                shard_out = shards_dir / f"{args.name}_shard_{sid:03d}_of_{args.num_shards:03d}.pkl"
+                if shard_out.is_file():
+                    continue
+                claim_dir = shards_dir / f"{args.name}_claim_{sid:03d}_of_{args.num_shards:03d}"
+                try:
+                    claim_dir.mkdir()
+                except FileExistsError:
+                    continue
+
+                if mlip_preprocessor is None:
+                    mlip_n_jobs = _resolve_mlip_n_jobs()
+                    mlip_preprocessor = MultiMLIPStabilityPreprocessor(
+                        mlip_names=["orb", "mace", "uma"],
+                        mlip_configs=mlip_configs,
+                        relax_structures=preprocessor_config["stability"],
+                        relaxation_config={"fmax": 0.02, "steps": 50},
+                        calculate_formation_energy=preprocessor_config["stability"],
+                        calculate_energy_above_hull=preprocessor_config["stability"],
+                        extract_embeddings=preprocessor_config["embeddings"],
+                        timeout=300,
+                        n_jobs=mlip_n_jobs,
+                    )
+
+                my_indices = list(range(sid, len(valid_structures), args.num_shards))
+                my_structures = [valid_structures[i] for i in my_indices]
+                logger.info(f"🚀 Running Multi-MLIP shard {sid}/{args.num_shards} on {len(my_structures)}/{len(valid_structures)} structures...")
+                t_sh = time.time()
+                mlip_res = mlip_preprocessor(my_structures)
+                failed_set = set(mlip_res.failed_indices)
+                aligned = []
+                it = iter(mlip_res.processed_structures)
+                for local_i in range(len(my_structures)):
+                    aligned.append(None if local_i in failed_set else next(it))
+                tmp_out = shard_out.with_suffix(".pkl.tmp")
+                with open(tmp_out, "wb") as _f:
+                    _pickle.dump({"indices": my_indices, "structures": aligned}, _f, protocol=_pickle.HIGHEST_PROTOCOL)
+                tmp_out.replace(shard_out)
+                shards_completed_here += 1
+                logger.info(f"✅ Saved shard {sid}/{args.num_shards} in {time.time()-t_sh:.1f}s -> {shard_out}")
+
+            # If all shards are now complete, atomically claim and execute final merge immediately!
+            all_done = all(
+                (shards_dir / f"{args.name}_shard_{s:03d}_of_{args.num_shards:03d}.pkl").is_file()
+                for s in range(args.num_shards)
+            )
+            if all_done:
+                merge_claim = shards_dir / f"{args.name}_merge_{args.num_shards:03d}.claim"
+                try:
+                    merge_claim.mkdir()
+                    logger.info(f"🏁 All {args.num_shards} shards complete! Running immediate in-job merge & final benchmarks...")
+                    args.merge_shards = args.num_shards
+                except FileExistsError:
+                    return
+            else:
+                return
+
+        if args.merge_shards > 0:
+            with open(prep_pkl, "rb") as _f:
+                prep_data = _pickle.load(_f)
+            validity_result = prep_data["validity_result"]
+            validity_filtering_metadata = prep_data["validity_filtering_metadata"]
+            n_total_structures = prep_data["n_total_structures"]
+            n_valid = len(prep_data["pre_mlip_structures"])
+            merged = [None] * n_valid
+            seen_slots = set()
+            for sid in range(args.merge_shards):
+                sp = shards_dir / f"{args.name}_shard_{sid:03d}_of_{args.merge_shards:03d}.pkl"
+                if not sp.is_file():
+                    raise FileNotFoundError(f"Missing shard file: {sp}")
+                with open(sp, "rb") as _f:
+                    sd = _pickle.load(_f)
+                for idx, st_obj in zip(sd["indices"], sd["structures"]):
+                    merged[idx] = st_obj
+                    seen_slots.add(idx)
+            assert len(seen_slots) == n_valid, f"Expected {n_valid} slots, got {len(seen_slots)}"
+            processed_valid_structures = [s for s in merged if s is not None]
+            config = load_benchmark_config(args.config)
+            if args.fingerprint_method != "short-bawl":
+                config["fingerprint_method"] = args.fingerprint_method
+            benchmark_families = args.families or ["distribution", "diversity", "novelty", "uniqueness", "hhi", "sun", "stability"]
+            remaining_benchmark_results = run_remaining_benchmarks(
+                processed_valid_structures, benchmark_families, config, args.monitor_memory
+            )
+            if processed_valid_structures:
+                save_per_crystal_mlip_raw(processed_valid_structures, args.name)
+            results_file = save_results(
+                validity_result, remaining_benchmark_results, validity_filtering_metadata, args.name, args.config, n_total_structures
+            )
+            print(f"🎉 SHARDED BENCHMARK MERGE COMPLETE -> {results_file}")
+            if args.cifs:
+                cifs_p = Path(args.cifs).resolve()
+                if cifs_p.name == "cifs":
+                    import shutil as _shutil, subprocess as _sp
+                    eval_dir = cifs_p.parent
+                    res_final = Path(__file__).parent.parent / "results_final"
+                    dst_json = eval_dir / "benchmark_results.json"
+                    _shutil.copy2(results_file, dst_json)
+                    for suf in ("per_crystal_validity.csv", "per_crystal_mlip.csv", "relaxed_structures.pkl"):
+                        src_f = res_final / f"{args.name}_{suf}"
+                        if src_f.is_file():
+                            _shutil.copy2(src_f, eval_dir / suf)
+                    ext_py = Path(__file__).parent / "extract_benchmark_metrics.py"
+                    if ext_py.is_file():
+                        _sp.run([sys.executable, str(ext_py), str(dst_json), "--output-dir", str(eval_dir)], check=True)
+                    logger.info(f"✅ Synced all final results & benchmark_results.csv to {eval_dir}")
+            return
 
         # Load structures based on input type
         if args.csv:
@@ -935,6 +1222,7 @@ def main():
                         from pymatgen.core import Structure
 
                         structure = Structure.from_file(cif_path)
+                        structure.properties["cif_file"] = Path(cif_path).name
                         structures.append(structure)
                         pbar.set_postfix(
                             {
@@ -1013,7 +1301,7 @@ def main():
         # Step 1: Run validity processing and filtering
         validity_result, valid_structures, validity_filtering_metadata = (
             run_validity_preprocessing_and_filtering(
-                structures, config, args.monitor_memory
+                structures, config, args.monitor_memory, run_name=args.name
             )
         )
 
@@ -1052,6 +1340,33 @@ def main():
         preprocessor_config["validity"] = False
         logger.info(f"Remaining preprocessor config: {preprocessor_config}")
 
+        if args.prep_shards:
+            non_mlip_cfg = {
+                "validity": False,
+                "distribution": preprocessor_config["distribution"],
+                "fingerprint": preprocessor_config["fingerprint"],
+                "stability": False,
+                "embeddings": False,
+            }
+            pre_mlip_structures, _ = run_remaining_preprocessors(
+                valid_structures, non_mlip_cfg, config, args.name, args.monitor_memory, False
+            )
+            tmp_prep = prep_pkl.with_suffix(".pkl.tmp")
+            with open(tmp_prep, "wb") as _f:
+                _pickle.dump(
+                    {
+                        "validity_result": validity_result,
+                        "validity_filtering_metadata": validity_filtering_metadata,
+                        "n_total_structures": n_total_structures,
+                        "pre_mlip_structures": pre_mlip_structures,
+                    },
+                    _f,
+                    protocol=_pickle.HIGHEST_PROTOCOL,
+                )
+            tmp_prep.replace(prep_pkl)
+            logger.info(f"✅ Saved pre-MLIP shard prep ({len(pre_mlip_structures)} valid structures) -> {prep_pkl}")
+            return
+
         # Step 3: Run remaining preprocessors on valid structures only
         processed_valid_structures, preprocessor_results = run_remaining_preprocessors(
             valid_structures,
@@ -1066,6 +1381,9 @@ def main():
         remaining_benchmark_results = run_remaining_benchmarks(
             processed_valid_structures, benchmark_families, config, args.monitor_memory
         )
+
+        if processed_valid_structures:
+            save_per_crystal_mlip_raw(processed_valid_structures, args.name)
 
         # Save results
         results_file = save_results(

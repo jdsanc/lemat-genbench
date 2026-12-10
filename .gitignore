@@ -257,3 +257,6 @@ mp_20_results.zip
 results_final_jan_models.zip
 validity_comparison_results.zip
 results_final_jan_models/
+
+# Local pre-indexed convex hull caches
+data/convex_hulls/

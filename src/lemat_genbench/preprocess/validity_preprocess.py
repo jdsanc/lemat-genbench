@@ -8,6 +8,7 @@ adds comprehensive validity information as properties to the Structure objects.
 
 import time
 import warnings
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass
 from typing import Any, Dict
 
@@ -270,30 +271,44 @@ class ValidityPreprocessor(BasePreprocessor):
             # Get process attributes once
             process_args = self._get_process_attributes()
             
-            with tqdm(total=n_input, desc=f"Processing {self.name}") as pbar:
-                for i, structure in enumerate(structures):
-                    try:
-                        # Add index and source to process args
-                        process_args_with_id = {
-                            **process_args,
-                            "structure_index": i,
-                            "original_source": structure_sources[i],
-                        }
-                        
-                        processed_structure = self.process_structure(
-                            structure, **process_args_with_id
-                        )
-                        processed_structures.append(processed_structure)
-                        
-                    except Exception as e:
-                        failed_indices.append(i)
-                        warnings.append(f"Failed to process structure {i} ({structure_sources[i]}): {str(e)}")
-                        logger.debug(
-                            f"Failed to process structure {i} for {self.name}",
-                            exc_info=True,
-                        )
-                    
-                    pbar.update(1)
+            if self.config.n_jobs <= 1 or n_input <= 1:
+                with tqdm(total=n_input, desc=f"Processing {self.name}") as pbar:
+                    for i, structure in enumerate(structures):
+                        try:
+                            process_args_with_id = {
+                                **process_args,
+                                "structure_index": i,
+                                "original_source": structure_sources[i],
+                            }
+                            processed_structures.append(
+                                self.process_structure(structure, **process_args_with_id)
+                            )
+                        except Exception as e:
+                            failed_indices.append(i)
+                            warnings.append(f"Failed to process structure {i} ({structure_sources[i]}): {str(e)}")
+                        pbar.update(1)
+            else:
+                num_workers = min(self.config.n_jobs, n_input)
+                num_chunks = min(n_input, num_workers * 8)
+                chunk_sz = max(1, (n_input + num_chunks - 1) // num_chunks)
+                indexed = [(i, structure_sources[i], structures[i]) for i in range(n_input)]
+                chunks = [indexed[j : j + chunk_sz] for j in range(0, n_input, chunk_sz)]
+                with ProcessPoolExecutor(max_workers=num_workers) as executor:
+                    fut_to_idx = {
+                        executor.submit(self._process_validity_chunk, ch, process_args): c_idx
+                        for c_idx, ch in enumerate(chunks)
+                    }
+                    chunk_outs = [None] * len(chunks)
+                    with tqdm(total=n_input, desc=f"Processing {self.name} ({num_workers} workers)") as pbar:
+                        for fut in as_completed(fut_to_idx):
+                            c_idx = fut_to_idx[fut]
+                            res = fut.result()
+                            chunk_outs[c_idx] = res
+                            pbar.update(res[3])
+                    for ch_ok, ch_fail, ch_warn, _ in chunk_outs:
+                        processed_structures.extend(ch_ok)
+                        failed_indices.extend(ch_fail)
+                        warnings.extend(ch_warn)
         
         except Exception as e:
             logger.error(f"Global failure in preprocessor {self.name}", exc_info=True)
@@ -314,6 +329,18 @@ class ValidityPreprocessor(BasePreprocessor):
             failed_indices=failed_indices,
             warnings=warnings,
         )
+
+    @staticmethod
+    def _process_validity_chunk(items, process_args):
+        ok, fail, warn = [], [], []
+        for i, src, struct in items:
+            try:
+                kw = {**process_args, "structure_index": i, "original_source": src}
+                ok.append(ValidityPreprocessor.process_structure(struct, **kw))
+            except Exception as e:
+                fail.append(i)
+                warn.append(f"Failed to process structure {i} ({src}): {str(e)}")
+        return ok, fail, warn, len(items)
 
     @staticmethod
     def process_structure(

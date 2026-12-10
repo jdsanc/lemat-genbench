@@ -19,6 +19,27 @@ from pymatgen.core import Structure
 
 from lemat_genbench.preprocess.base import BasePreprocessor, PreprocessorConfig
 from lemat_genbench.utils.logging import logger
+import signal
+import threading
+from lemat_genbench.preprocess.reference_energies import (
+    get_energy_above_hull,
+    get_formation_energy_per_atom_from_composition_energy,
+)
+
+
+def _run_with_timeout(timeout_sec: int, fn, args):
+    if timeout_sec and timeout_sec > 0 and threading.current_thread() is threading.main_thread():
+        def _alarm_handler(signum, frame):
+            raise FunctionTimedOut(f"Timed out after {timeout_sec}s")
+        prev_handler = signal.signal(signal.SIGALRM, _alarm_handler)
+        signal.setitimer(signal.ITIMER_REAL, float(timeout_sec))
+        try:
+            return fn(*args)
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0.0)
+            signal.signal(signal.SIGALRM, prev_handler)
+    return func_timeout(timeout_sec, fn, args=args)
+
 
 multiprocessing.set_start_method("spawn", force=True)
 
@@ -375,10 +396,10 @@ class MultiMLIPStabilityPreprocessor(BasePreprocessor):
 
                 try:
                     # Run MLIP-specific calculations with timeout
-                    mlip_result = func_timeout(
+                    mlip_result = _run_with_timeout(
                         timeout,
                         _process_single_mlip,
-                        args=[
+                        [
                             structure,
                             calculator,
                             mlip_name,
@@ -426,8 +447,7 @@ class MultiMLIPStabilityPreprocessor(BasePreprocessor):
             # Create a clean copy of the structure before returning (for multiprocessing serialization)
             clean_structure = _create_clean_structure_copy(structure)
 
-            # Clear memory in worker process
-            _clear_worker_memory()
+            # Keep PyTorch CUDA caching allocator warm across crystals (no per-crystal empty_cache/gc.collect)
 
             return clean_structure
 
@@ -463,7 +483,7 @@ def _process_single_mlip(
         # Calculate formation energy if requested
         if calculate_formation_energy:
             try:
-                formation_energy = calculator.calculate_formation_energy(structure)
+                formation_energy = get_formation_energy_per_atom_from_composition_energy(float(energy_result.energy), structure.composition)
                 results["formation_energy"] = _detach_tensors(formation_energy)
                 logger.debug(
                     f"[{mlip_name}] Formation energy: {formation_energy:.3f} eV/atom for {structure.formula}"
@@ -477,7 +497,7 @@ def _process_single_mlip(
         # Calculate energy above hull if requested
         if calculate_energy_above_hull:
             try:
-                e_above_hull = calculator.calculate_energy_above_hull(structure)
+                e_above_hull = get_energy_above_hull(float(energy_result.energy), structure.composition, hull_type=calculator.hull_type)
                 results["e_above_hull"] = _detach_tensors(e_above_hull)
                 logger.debug(
                     f"[{mlip_name}] E_above_hull: {e_above_hull:.3f} eV/atom for {structure.formula}"
@@ -530,7 +550,9 @@ def _process_single_mlip(
                 if calculate_formation_energy:
                     try:
                         relaxed_formation_energy = (
-                            calculator.calculate_formation_energy(relaxed_structure)
+                            get_formation_energy_per_atom_from_composition_energy(
+                                float(relaxation_result.energy), relaxed_structure.composition
+                            )
                         )
                         results["relaxed_formation_energy"] = _detach_tensors(
                             relaxed_formation_energy
@@ -543,8 +565,10 @@ def _process_single_mlip(
 
                 if calculate_energy_above_hull:
                     try:
-                        relaxed_e_above_hull = calculator.calculate_energy_above_hull(
-                            relaxed_structure
+                        relaxed_e_above_hull = get_energy_above_hull(
+                            float(relaxation_result.energy),
+                            relaxed_structure.composition,
+                            hull_type=calculator.hull_type,
                         )
                         results["relaxed_e_above_hull"] = _detach_tensors(
                             relaxed_e_above_hull

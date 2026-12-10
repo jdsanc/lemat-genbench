@@ -166,18 +166,15 @@ class ChargeNeutralityMetric(BaseMetric):
         # try:
         
         comp = Composition(structure.composition)
-        here = Path(__file__).resolve().parent
-        three_up = here.parents[2]
-
-        # Try loading from repo root first, fallback to package data directory
-        oxi_state_mapping_path = three_up / "data" / "lemat_icsd_oxi_state_mapping.json"
-        if not oxi_state_mapping_path.exists():
-            # Fallback: load from package data directory (works when installed as package)
-            package_data_dir = here.parent / "data"
-            oxi_state_mapping_path = package_data_dir / "lemat_icsd_oxi_state_mapping.json"
-        
-        with open(oxi_state_mapping_path, "r") as f:
-            oxi_state_mapping = json.load(f)
+        oxi_state_mapping = getattr(ChargeNeutralityMetric, "_OXI_STATE_MAPPING", None)
+        if oxi_state_mapping is None:
+            here = Path(__file__).resolve().parent
+            oxi_state_mapping_path = here.parents[2] / "data" / "lemat_icsd_oxi_state_mapping.json"
+            if not oxi_state_mapping_path.exists():
+                oxi_state_mapping_path = here.parent / "data" / "lemat_icsd_oxi_state_mapping.json"
+            with open(oxi_state_mapping_path, "r") as f:
+                oxi_state_mapping = json.load(f)
+            ChargeNeutralityMetric._OXI_STATE_MAPPING = oxi_state_mapping
 
         oxi_states_override = {}
         for e in comp.elements:

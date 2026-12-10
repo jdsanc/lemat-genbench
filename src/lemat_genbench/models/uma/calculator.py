@@ -71,6 +71,11 @@ class UMACalculator(BaseMLIPCalculator):
             device_str = (
                 str(self.device) if hasattr(self.device, "type") else self.device
             )
+            if isinstance(device_str, str) and device_str.startswith("cuda"):
+                import torch
+                if hasattr(self.device, "index") and self.device.index is not None:
+                    torch.cuda.set_device(self.device.index)
+                device_str = "cuda"
 
             # Load the UMA predictor - UMA doesn't accept precision parameter
             self.predictor = pretrained_mlip.get_predict_unit(
